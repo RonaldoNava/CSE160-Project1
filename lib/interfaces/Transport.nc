@@ -98,6 +98,9 @@ interface Transport{
     */
    command uint16_t read(socket_t fd, uint8_t *buff, uint16_t bufflen);
 
+   //get the result of the last socket operation
+   command uint8_t status(socket_t fd);
+
    /**
     * Attempts a connection to an address.
     * @param
@@ -144,6 +147,8 @@ interface Transport{
     *   to listen else FAIL.
     */
    command error_t listen(socket_t fd);
+
+   command error_t listenBacklog(socket_t fd, uint8_t maxPending);
 
    event void connectDone(socket_t fd, error_t result);
 

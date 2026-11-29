@@ -24,6 +24,18 @@ enum socket_state{
 };
 
 enum {
+    SOCKET_OK = 0,
+    SOCKET_WOULD_BLOCK = 1,
+    SOCKET_EOF = 2,
+    SOCKET_INVALID = 3,
+    SOCKET_BAD_STATE = 4,
+    SOCKET_BAD_ARGUMENT = 5,
+    SOCKET_FAILED = 6,
+    SOCKET_ADDR_IN_USE = 7,
+    SOCKET_NO_RESOURCES = 8
+};
+
+enum {
     TRANSPORT_RTO_MS = 3000,
     TRANSPORT_MAX_RETRIES = 5,
     TRANSPORT_TIMER_MS = 100,
@@ -93,12 +105,14 @@ typedef struct socket_store_t{
     uint16_t finSeq;
     uint32_t timeWaitDeadline;
 
+    uint8_t maxPending;
     bool acceptedPending;
 
     bool ackPending;
     bool failed;
     uint32_t progressDeadline;
 
+    uint8_t lastResult;
 }socket_store_t;
 
 #endif

@@ -550,21 +550,25 @@ implementation
             routeIndex++;
         }
 
-        sendSlot = routeIndex;
         msg.payload[1] = entryCount;
-        // send the packet only if it contains at least one route entry
-        if (entryCount)
-        {
-            if (call Sender.send(msg, recipient) != SUCCESS)
-            {
+
+        if (entryCount) {
+            if (call Sender.send(msg, recipient) != SUCCESS) {
                 dbg(ROUTING_CHANNEL,
-                    "Node %d: DV advertisement queue full to %d\n",
+                    "Node %d: DV advertisement queue full to %d, retrying\n",
                     TOS_NODE_ID, recipient);
+
+                // Retry this advertisement without advancing
+                // to the next route or neighbor.
+                call sendTimer.startOneShot(DV_SEND_SPACING_MS);
+                return;
             }
         }
-        // once this neighbor has received all parts, move to the next neighbor
-        if (sendSlot >= DV_MAX_ROUTES)
-        {
+
+        // Advance only after the packet was successfully queued.
+        sendSlot = routeIndex;
+
+        if (sendSlot >= DV_MAX_ROUTES) {
             sendSlot = 0;
             sendPeer++;
         }

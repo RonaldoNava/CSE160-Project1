@@ -166,6 +166,29 @@ implementation {
         return -1;
     }
 
+
+    uint8_t countPending(int8_t listener) {
+        uint8_t i;
+        uint8_t count = 0;
+
+        for (i = 0; i < MAX_NUM_OF_SOCKETS; i++) {
+            if (i != listener &&
+                sockets[i].used &&
+                !sockets[i].activeOpen &&
+                sockets[i].localAddr == sockets[listener].localAddr &&
+                sockets[i].src == sockets[listener].src &&
+                (sockets[i].state == SYN_RCVD ||
+                (sockets[i].state == ESTABLISHED &&
+                sockets[i].acceptedPending))) {
+
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+
     int8_t allocateSocket() {
         uint8_t i;
 
@@ -267,11 +290,24 @@ implementation {
     
     void sendAck(socket_store_t *s) {
         uint16_t seq = s->nextSend;
+        error_t result;
 
         if (s->finSent)
             seq++;
 
-        s->ackPending = sendControl(s, TP_FLAG_ACK, seq, ackNumber(s)) != SUCCESS;
+        result = sendControl(s, TP_FLAG_ACK, seq, ackNumber(s));
+        s->ackPending = result != SUCCESS;
+
+        dbg("Project3TGen",
+            "t=%lu node=%u conn=%u:%u->%u:%u fd=%u "
+            "ACK_TX ack=%u accepted=%u\n",
+            (unsigned long)now(),
+            TOS_NODE_ID,
+            s->localAddr, s->src,
+            s->dest.addr, s->dest.port,
+            (unsigned int)(s - sockets + 1),
+            ackNumber(s),
+            result == SUCCESS);
     }
 
 
@@ -317,17 +353,28 @@ implementation {
         return index + 1;
     }
 
+
     command error_t Transport.bind(socket_t fd, socket_addr_t *addr) {
         int8_t index = socketIndex(fd);
+        uint8_t i;
 
         if (index < 0 || addr == NULL)
             return FAIL;
 
-        if (sockets[index].state != CLOSED)
+        // A socket can only be bound once.
+        if (sockets[index].state != CLOSED || sockets[index].src != 0)
             return FAIL;
-        
+
         if (addr->addr != TOS_NODE_ID || addr->port == 0)
             return FAIL;
+
+        // Check if another socket already uses this local port.
+        for (i = 0; i < MAX_NUM_OF_SOCKETS; i++) {
+            if (i != index && sockets[i].used &&
+                sockets[i].localAddr == addr->addr &&
+                sockets[i].src == addr->port)
+                return FAIL;
+        }
 
         sockets[index].localAddr = addr->addr;
         sockets[index].src = addr->port;
@@ -335,39 +382,67 @@ implementation {
         return SUCCESS;
     }
 
-    command error_t Transport.listen(socket_t fd) {
+
+
+    error_t startListening(socket_t fd, uint8_t maxPending) {
         int8_t index = socketIndex(fd);
         socket_store_t *s;
 
-        if (index < 0)
+        if (index < 0 || maxPending == 0 ||
+            maxPending > MAX_NUM_OF_SOCKETS - 1)
             return FAIL;
 
         s = &sockets[index];
+
         if (s->state != CLOSED || s->src == 0)
             return FAIL;
 
         if (findListener(s->localAddr, s->src) >= 0)
             return FAIL;
 
+        s->maxPending = maxPending;
         s->state = LISTEN;
+
         logState(s, "LISTEN");
         return SUCCESS;
     }
 
-     command socket_t Transport.accept(socket_t fd) {
+    //keep the original Project 3 function
+    command error_t Transport.listen(socket_t fd) {
+        return startListening(fd, MAX_NUM_OF_SOCKETS - 1);
+    }
+
+    //Project 4 allows us to choose the connection limit
+    command error_t Transport.listenBacklog(socket_t fd, uint8_t maxPending) {
+        return startListening(fd, maxPending);
+    }
+
+
+    command socket_t Transport.accept(socket_t fd) {
         int8_t index = socketIndex(fd);
         uint8_t i;
 
-        if (index < 0 || sockets[index].state != LISTEN)
+        if (index < 0)
             return 0;
 
+        if (sockets[index].state != LISTEN) {
+            sockets[index].lastResult = SOCKET_BAD_STATE;
+            return 0;
+        }
+
         for (i = 0; i < MAX_NUM_OF_SOCKETS; i++) {
-            if (sockets[i].used && sockets[i].state == ESTABLISHED &&
-                sockets[i].src == sockets[index].src && sockets[i].acceptedPending) {
+            if (sockets[i].used &&
+                !sockets[i].activeOpen &&
+                sockets[i].state == ESTABLISHED &&
+                sockets[i].localAddr == sockets[index].localAddr &&
+                sockets[i].src == sockets[index].src &&
+                sockets[i].acceptedPending) {
+
                 sockets[i].acceptedPending = FALSE;
                 return i + 1;
             }
         }
+        sockets[index].lastResult = SOCKET_WOULD_BLOCK;
         return 0;
     }
 
@@ -376,6 +451,15 @@ implementation {
         if (index < 0)
             return 0;
         return index + 1;
+    }
+
+    command uint8_t Transport.status(socket_t fd) {
+        int8_t index = socketIndex(fd);
+
+        if (index < 0)
+            return SOCKET_INVALID;
+
+        return sockets[index].lastResult;
     }
 
 // #endregion
@@ -448,6 +532,7 @@ implementation {
     void handleSyn(uint16_t source, TransportSegment *segment) {
 
         int8_t index;
+        int8_t listener;
         socket_store_t *s;
 
         // Validate the SYN
@@ -476,8 +561,15 @@ implementation {
             return;
         }
 
+
         //check if a server is listening
-        if (findListener(TOS_NODE_ID, segment->destPort) < 0)
+        listener = findListener(TOS_NODE_ID, segment->destPort);
+
+        if (listener < 0)
+            return;
+
+        //check if the listener has room for another connection
+        if (countPending(listener) >= sockets[listener].maxPending)
             return;
 
         //allocate independent connection
@@ -640,49 +732,119 @@ implementation {
 
 // #region Reliable Data Transfer
     //store bytes until they are acknowledged; never overwrite unacknowledged data.
+
     command uint16_t Transport.write(socket_t fd, uint8_t *buff, uint16_t bufflen) {
         int8_t index = socketIndex(fd);
         uint16_t count = 0;
         socket_store_t *s;
 
-        if (index < 0 || buff == NULL)
-            return 0;
-        s = &sockets[index];
-        if (s->state != ESTABLISHED || s->closeRequested)
+        if (index < 0)
             return 0;
 
-        if (s->writeEnd == s->sendBase && bufflen > 0)
+        s = &sockets[index];
+
+        if (s->failed) {
+            s->lastResult = SOCKET_FAILED;
+            return 0;
+        }
+
+        if (s->state != ESTABLISHED || s->closeRequested) {
+            s->lastResult = SOCKET_BAD_STATE;
+            return 0;
+        }
+
+        if (bufflen == 0) {
+            s->lastResult = SOCKET_OK;
+            return 0;
+        }
+
+        if (buff == NULL) {
+            s->lastResult = SOCKET_BAD_ARGUMENT;
+            return 0;
+        }
+
+        if (s->writeEnd == s->sendBase)
             progress(s);
 
-        while (count < bufflen && s->writeEnd - s->sendBase < SOCKET_BUFFER_SIZE &&
-               s->writeEnd < 65534U) {
+        //copy as many bytes as the send buffer can hold
+        while (count < bufflen &&
+            s->writeEnd - s->sendBase < SOCKET_BUFFER_SIZE &&
+            s->writeEnd < 65534U) {
+
             s->sendBuff[s->writeEnd % SOCKET_BUFFER_SIZE] = buff[count];
             s->writeEnd++;
             count++;
         }
+
+        if (count > 0)
+            s->lastResult = SOCKET_OK;
+        else if (s->writeEnd >= 65534U)
+            s->lastResult = SOCKET_FAILED;
+        else
+            s->lastResult = SOCKET_WOULD_BLOCK;
+
         return count;
     }
 
+
     //read bytes that have arrived in order and advertise the newly available space
     //the application consumed the bytes
+
     command uint16_t Transport.read(socket_t fd, uint8_t *buff, uint16_t bufflen) {
         int8_t index = socketIndex(fd);
         uint16_t count = 0;
         socket_store_t *s;
 
-        if (index < 0 || buff == NULL)
+        if (index < 0)
             return 0;
+
         s = &sockets[index];
 
+        if (s->failed) {
+            s->lastResult = SOCKET_FAILED;
+            return 0;
+        }
+
+        //reading is not allowed before a connection is established
+        if (s->state == CLOSED || s->state == LISTEN ||
+            s->state == SYN_SENT || s->state == SYN_RCVD) {
+            s->lastResult = SOCKET_BAD_STATE;
+            return 0;
+        }
+
+        if (bufflen == 0) {
+            s->lastResult = SOCKET_OK;
+            return 0;
+        }
+
+        if (buff == NULL) {
+            s->lastResult = SOCKET_BAD_ARGUMENT;
+            return 0;
+        }
+
+        //copy available bytes into the application's buffer
         while (count < bufflen && s->readBase < s->nextExpected) {
             buff[count] = s->rcvdBuff[s->readBase % SOCKET_BUFFER_SIZE];
             s->readBase++;
             count++;
         }
-        if (count > 0 && !s->failed)
+
+        if (count > 0) {
+            s->lastResult = SOCKET_OK;
+
+            //advertise the newly available receive space
             s->ackPending = TRUE;
+        }
+        else if (s->finReceived) {
+            s->lastResult = SOCKET_EOF;
+        }
+        else {
+            s->lastResult = SOCKET_WOULD_BLOCK;
+        }
+
         return count;
     }
+
 
     command void Transport.dropNextData() {
         testDropNextData = TRUE;
@@ -703,6 +865,18 @@ implementation {
         }
         if (s->state == SYN_SENT || s->state == TIME_WAIT || s->failed)
             return;
+
+        dbg("Project3TGen",
+            "t=%lu node=%u conn=%u:%u->%u:%u fd=%u "
+            "ACK_SEEN ack=%u base=%u next=%u\n",
+            (unsigned long)now(),
+            TOS_NODE_ID,
+            s->localAddr, s->src,
+            s->dest.addr, s->dest.port,
+            (unsigned int)(s - sockets + 1),
+            segment->ack,
+            s->sendBase,
+            s->nextSend);
 
         //an ACK for FIN consumes sequence space but acknowledges no data bytes
         if (s->finSent && segment->ack == s->finSeq + 1) {
@@ -752,10 +926,18 @@ implementation {
                 s->timerActive = FALSE;
             }
 
-            dbg("Project3TGen",
-                "t=%lu node=%u ACK_RX ack=%u wnd=%u outstanding=%u\n",
-                (unsigned long)now(), TOS_NODE_ID,
-                segment->ack, s->peerWindow,
+           dbg("Project3TGen",
+                "t=%lu node=%u conn=%u:%u->%u:%u fd=%u "
+                "ACK_RX ack=%u wnd=%u outstanding=%u\n",
+                (unsigned long)now(),
+                TOS_NODE_ID,
+                s->localAddr,
+                s->src,
+                s->dest.addr,
+                s->dest.port,
+                (unsigned int)(s - sockets + 1),
+                segment->ack,
+                s->peerWindow,
                 s->nextSend - s->sendBase);
 
             signal Transport.acknowledged(index + 1, count);
@@ -793,7 +975,21 @@ implementation {
             dbg("Project3TGen", "t=%lu node=%u DATA_RX seq=%u len=%u ack=%u wnd=%u\n",
                 (unsigned long)now(), TOS_NODE_ID, segment->seq, segment->length, ackNumber(s), window(s));
         } else {
-            logState(s, "DATA_DISCARD duplicate/gap/window");
+            dbg("Project3TGen",
+                "t=%lu node=%u conn=%u:%u->%u:%u fd=%u "
+                "DATA_DISCARD seq=%u expected=%u len=%u wnd=%u fin=%u\n",
+                (unsigned long)now(),
+                TOS_NODE_ID,
+                s->localAddr,
+                s->src,
+                s->dest.addr,
+                s->dest.port,
+                (unsigned int)(s - sockets + 1),
+                segment->seq,
+                s->nextExpected,
+                segment->length,
+                window(s),
+                s->finReceived);
         }
         //duplicate or out-of-order data receives the same ACK
         sendAck(s);

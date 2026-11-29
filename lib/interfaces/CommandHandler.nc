@@ -12,4 +12,10 @@ interface CommandHandler{
    event void testDropData();
    event void setAppServer();
    event void setAppClient();
+   event void streamServer(uint8_t port);
+   event void streamClient(uint8_t localPort, uint16_t server,
+                           uint8_t serverPort, uint8_t tag);
+   event void streamStart(uint8_t localPort);
+   event void streamReadControl(uint8_t fd, uint8_t paused);
+   event void streamClose(uint8_t localPort);
 }

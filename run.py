@@ -8,7 +8,40 @@ CMD_TEST_CLIENT = 4
 CMD_TEST_SERVER = 5
 CMD_CLIENT_CLOSE = 7
 CMD_TEST_DROP_DATA = 8
+CMD_STREAM_SERVER = 10
+CMD_STREAM_CLIENT = 11
+CMD_STREAM_START = 12
+CMD_STREAM_READ_CONTROL = 13
+CMD_STREAM_CLOSE = 14
 
+def cmdStreamClose(s, node, localPort):
+    s.sendCMD(CMD_STREAM_CLOSE, node, chr(localPort))
+
+def cmdStreamPause(s, node, fd):
+    s.sendCMD(CMD_STREAM_READ_CONTROL, node, chr(fd) + chr(1))
+
+def cmdStreamResume(s, node, fd):
+    s.sendCMD(CMD_STREAM_READ_CONTROL, node, chr(fd) + chr(0))
+
+
+def cmdStreamStart(s, node, localPort):
+    s.sendCMD(CMD_STREAM_START, node, chr(localPort))
+
+def cmdStreamServer(s, node, port):
+    if not 1 <= port <= 255:
+        raise ValueError('Port must be 1..255')
+
+    s.sendCMD(CMD_STREAM_SERVER, node, chr(port))
+
+def cmdStreamClient(s, node, localPort, serverNode, serverPort, tag):
+    if not 1 <= localPort <= 255 or not 1 <= serverNode <= 255:
+        raise ValueError('Invalid port or server node')
+
+    if not 1 <= serverPort <= 255 or len(tag) != 1:
+        raise ValueError('Invalid server port or tag')
+
+    s.sendCMD(CMD_STREAM_CLIENT, node, ''.join(chr(v) for v in
+              [localPort, serverNode, serverPort, ord(tag)]))
 
 def cmdTestServer(s, serverAddress, listenPort):
     s.sendCMD(CMD_TEST_SERVER, serverAddress, chr(listenPort))

@@ -40,7 +40,7 @@ implementation{
       // we can ignore it.
       if(call sendTimer.isRunning() == FALSE){
           // A random element of delay is included to prevent congestion.
-         call sendTimer.startOneShot( (call Random.rand16() %300));
+         call sendTimer.startOneShot( (call Random.rand16() %100));
       }
    }
 
@@ -68,6 +68,9 @@ implementation{
 
          return SUCCESS;
       }
+      dbg("Project3TGen",
+         "node=%u SIMPLE_SEND_POOL_EMPTY dest=%u\n",
+         TOS_NODE_ID, dest);
       dbg(GENERAL_CHANNEL,
          "Node %d: SimpleSend queue full, dropping packet to %d\n",
          TOS_NODE_ID, dest);
