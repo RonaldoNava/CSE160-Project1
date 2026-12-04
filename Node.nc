@@ -48,6 +48,8 @@ implementation
 
    //track Project 4 listening sockets
    bool streamListeners[MAX_NUM_OF_SOCKETS + 1];
+   // Remember the local port belonging to each listener descriptor.
+   uint8_t streamListenerPorts[MAX_NUM_OF_SOCKETS + 1];
 
 
 
@@ -65,6 +67,11 @@ implementation
 
       uint8_t tag;
       uint8_t localPort;
+
+      // Track multiple messages on the same connection
+      uint16_t messageLength;
+      uint8_t messageNumber;
+      uint16_t lineBytes;
 
       uint16_t sent;
       uint16_t received;
@@ -293,6 +300,7 @@ implementation
       }
 
       streamListeners[fd] = TRUE;
+      streamListenerPorts[fd] = port;
 
       dbg("Project4Sockets",
          "t=%lu node=%u fd=%u STREAM_LISTEN port=%u maxPending=2\n",
@@ -339,6 +347,9 @@ implementation
       streamConnections[fd].tag = tag;
       streamConnections[fd].localPort = localPort;
 
+      streamConnections[fd].messageLength = STREAM_MESSAGE_LEN;
+      streamConnections[fd].messageNumber = 1;
+
       dbg("Project4Sockets",
          "t=%lu node=%u fd=%u CONNECT_START local=%u:%u remote=%u:%u tag=%c\n",
          (unsigned long)call testTimer.getNow(),
@@ -354,6 +365,20 @@ implementation
          if (streamConnections[fd].used &&
                streamConnections[fd].client &&
                streamConnections[fd].localPort == localPort) {
+
+               // If the previous message finished, prepare another message
+               // using the same socket and established connection
+               if (streamConnections[fd].finished) {
+                  streamConnections[fd].sent = 0;
+                  streamConnections[fd].received = 0;
+                  streamConnections[fd].mismatches = 0;
+
+                  streamConnections[fd].finished = FALSE;
+
+                  // The second message is 32 bytes including newline.
+                  streamConnections[fd].messageLength = 32;
+                  streamConnections[fd].messageNumber++;
+               }
 
                streamConnections[fd].started = TRUE;
 
@@ -426,6 +451,35 @@ implementation
                   TOS_NODE_ID, fd, s->tag);
          }
 
+         return;
+      }
+         // Project 4: Close a listening socket by its local port.
+         // Accepted connections remain active.
+      for (fd = 1; fd <= MAX_NUM_OF_SOCKETS; fd++) {
+
+         if (!streamListeners[fd] ||
+            streamListenerPorts[fd] != localPort)
+            continue;
+
+         if (call Transport.close(fd) == SUCCESS) {
+
+            streamListeners[fd] = FALSE;
+            streamListenerPorts[fd] = 0;
+
+            dbg("Project4Sockets",
+                  "t=%lu node=%u fd=%u LISTENER_CLOSED port=%u\n",
+                  (unsigned long)call testTimer.getNow(),
+                  TOS_NODE_ID,
+                  fd,
+                  localPort);
+         } else {
+            dbg("Project4Sockets",
+                  "t=%lu node=%u fd=%u LISTENER_CLOSE_FAIL port=%u\n",
+                  (unsigned long)call testTimer.getNow(),
+                  TOS_NODE_ID,
+                  fd,
+                  localPort);
+         }
          return;
       }
 
@@ -567,11 +621,11 @@ implementation
     c->used = FALSE;
 }
 
-   uint8_t streamByte(uint8_t tag, uint16_t offset) {
+   uint8_t streamByte(uint8_t tag, uint16_t offset, uint16_t length) {
       if (offset == 0)
          return tag;
 
-      if (offset == STREAM_MESSAGE_LEN - 1)
+      if (offset == length - 1)
          return '\n';
 
       return 'a' + ((offset - 1) % 26);
@@ -579,8 +633,11 @@ implementation
 
    event void testTimer.fired() {
       socket_t fd, connection;
-      uint8_t bytes[16];
+      uint8_t bytes[16];        // Existing Project 3 buffer
+      uint8_t streamBytes[31];  // Project 4 client buffer
+
       uint16_t n, i, remaining;
+      uint16_t requested;
       TestConnection *c;
       StreamConnection *stream;
       char text[17];
@@ -620,60 +677,80 @@ implementation
                   continue;
 
             //send the next part of the message
-            if (stream->sent < STREAM_MESSAGE_LEN) {
-                  remaining = STREAM_MESSAGE_LEN - stream->sent;
-                  n = remaining > sizeof(bytes) ? sizeof(bytes) : remaining;
+            if (stream->sent < stream->messageLength) {
+               remaining = stream->messageLength - stream->sent;
 
-                  for (i = 0; i < n; i++)
-                     bytes[i] = streamByte(stream->tag, stream->sent + i);
+               requested = remaining > sizeof(streamBytes)
+                  ? sizeof(streamBytes) : remaining;
 
-                  n = call Transport.write(fd, bytes, n);
-                  stream->sent += n;
+               // Generate only the next bytes belonging to this connection.
+               for (i = 0; i < requested; i++) {
+                  streamBytes[i] = streamByte(
+                        stream->tag,
+                        stream->sent + i,
+                        stream->messageLength);
+               }
 
-                  if (n)
-                     dbg("Project4App",
-                        "t=%lu node=%u fd=%u CLIENT_WRITE tag=%c total=%u\n",
+               // Transport may accept fewer bytes than requested.
+               n = call Transport.write(fd, streamBytes, requested);
+
+               // Advance only by the accepted byte count.
+               stream->sent += n;
+
+               if (n > 0 && n < requested) {
+                  dbg("Project4App",
+                        "t=%lu node=%u fd=%u PARTIAL_WRITE tag=%c requested=%u accepted=%u\n",
                         (unsigned long)call testTimer.getNow(),
-                        TOS_NODE_ID, fd, stream->tag, stream->sent);
+                        TOS_NODE_ID,
+                        fd,
+                        stream->tag,
+                        requested,
+                        n);
+               }
             }
 
             //read the echo while still sending
-            n = call Transport.read(fd, bytes, 7);
+            n = call Transport.read(fd, streamBytes, 7);
 
             if (n) {
-                  for (i = 0; i < n; i++) {
-                     if (bytes[i] != streamByte(
-                        stream->tag, stream->received + i))
-                        stream->mismatches++;
-                  }
+               for (i = 0; i < n; i++) {
+                  if (streamBytes[i] != streamByte(
+                     stream->tag,
+                     stream->received + i,
+                     stream->messageLength))
+                     stream->mismatches++;
+               }
 
-                  stream->received += n;
+               stream->received += n;
 
-                  if (stream->received >= STREAM_MESSAGE_LEN) {
-                     stream->finished = TRUE;
+               if (stream->received >= stream->messageLength) {
+                  stream->finished = TRUE;
 
-                     dbg("Project4App",
-                        "t=%lu node=%u fd=%u ECHO_%s tag=%c bytes=%u mismatches=%u\n",
-                        (unsigned long)call testTimer.getNow(),
-                        TOS_NODE_ID, fd,
-                        stream->received == STREAM_MESSAGE_LEN &&
-                        stream->sent == STREAM_MESSAGE_LEN &&
-                        stream->mismatches == 0 ? "OK" : "FAIL",
-                        stream->tag, stream->received,
-                        stream->mismatches);
-                  }
+                  dbg("Project4App",
+                     "t=%lu node=%u fd=%u ECHO_%s tag=%c bytes=%u mismatches=%u message=%u\n",
+                     (unsigned long)call testTimer.getNow(),
+                     TOS_NODE_ID, fd,
+                     stream->received == stream->messageLength &&
+                     stream->sent == stream->messageLength &&
+                     stream->mismatches == 0 ? "OK" : "FAIL",
+                     stream->tag,
+                     stream->received,
+                     stream->mismatches,
+                     stream->messageNumber);
+               }
             }
          }
+
          else {
             //first send any echo bytes still pending
             if (stream->pendingSent < stream->pendingCount) {
-                  n = call Transport.write(
-                     fd,
-                     &stream->pending[stream->pendingSent],
-                     stream->pendingCount - stream->pendingSent);
+               n = call Transport.write(
+                  fd,
+                  &stream->pending[stream->pendingSent],
+                  stream->pendingCount - stream->pendingSent);
 
-                  stream->pendingSent += n;
-                  stream->sent += n;
+               stream->pendingSent += n;
+               stream->sent += n;
             }
 
             //only read more when the pending echo is handled
@@ -690,6 +767,28 @@ implementation
 
                      stream->received += n;
                      stream->pendingCount = n;
+
+                     // Track newline-delimited messages on this socket.
+                  for (i = 0; i < n; i++) {
+
+                     // The first byte of each message identifies its tag.
+                     if (stream->lineBytes == 0)
+                        stream->tag = stream->pending[i];
+
+                     stream->lineBytes++;
+
+                     if (stream->pending[i] == '\n') {
+                        dbg("Project4App",
+                              "t=%lu node=%u fd=%u SERVER_LINE_COMPLETE tag=%c bytes=%u\n",
+                              (unsigned long)call testTimer.getNow(),
+                              TOS_NODE_ID,
+                              fd,
+                              stream->tag,
+                              stream->lineBytes);
+
+                        stream->lineBytes = 0;
+                     }
+                  }
 
                      //print received text without treating it as a C string
                      memcpy(text, stream->pending, n);
@@ -759,5 +858,4 @@ implementation
          }
       }
    }
-
 }

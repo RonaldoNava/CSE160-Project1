@@ -1080,13 +1080,34 @@ implementation {
 
         if (index < 0)
             return FAIL;
+
         s = &sockets[index];
+
+        // Project 4: Closing a listener stops new connections.
+        // Already-accepted sockets have independent records.
+        if (s->state == LISTEN) {
+            s->state = CLOSED;
+            s->maxPending = 0;
+            s->used = FALSE;
+
+            dbg("Project4Sockets",
+                "t=%lu node=%u fd=%u TRANSPORT_LISTENER_CLOSED\n",
+                (unsigned long)now(),
+                TOS_NODE_ID, fd);
+
+            return SUCCESS;
+        }
+
+        // Existing connected-socket behavior remains unchanged.
         if (s->state != ESTABLISHED && s->state != CLOSE_WAIT)
             return FAIL;
+
         s->closeRequested = TRUE;
         progress(s);
+
         return SUCCESS;
     }
+
 
     command error_t Transport.release(socket_t fd) {
         int8_t index = socketIndex(fd);

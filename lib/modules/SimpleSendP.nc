@@ -68,9 +68,6 @@ implementation{
 
          return SUCCESS;
       }
-      dbg("Project3TGen",
-         "node=%u SIMPLE_SEND_POOL_EMPTY dest=%u\n",
-         TOS_NODE_ID, dest);
       dbg(GENERAL_CHANNEL,
          "Node %d: SimpleSend queue full, dropping packet to %d\n",
          TOS_NODE_ID, dest);

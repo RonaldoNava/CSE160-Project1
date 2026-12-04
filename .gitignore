@@ -7,3 +7,11 @@ TOSSIM.py
 _TOSSIMmodule.so
 
 *.log
+
+# Temporary source backups
+*.before_*
+
+# Python caches
+__pycache__/
+simbuild/
+build/
