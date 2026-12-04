@@ -13,7 +13,6 @@ module TransportP {
 
 implementation {
 // #region Structs and Variables
- //(Provides)
     void enterTimeWait(socket_store_t *s);
 
     typedef struct {
@@ -33,15 +32,16 @@ implementation {
 // #endregion
 
 // #region Packet Encoding and Decoding
-    //encode 16-bit seq or ack numbers (each position in payload arr can only hold one byte)
+    // store a 16-bit number as two bytes in network byte order
     void encode16(uint8_t *output, uint16_t value){
         output[0] = (uint8_t)(value >> 8);
         output[1] = (uint8_t)(value & 0xFF);
     }
+    // rebuild a 16-bit number from its high and low bytes
     uint16_t decode16(uint8_t high, uint8_t low){
         return ((uint16_t)high << 8) | low;
     }
-
+    // check that a transport segment has valid ports, flags, data length, and receive window
     bool validSegment(TransportSegment *segment){
         if (segment->srcPort == 0 || segment->destPort == 0)
             return FALSE;
@@ -67,7 +67,7 @@ implementation {
                 return FALSE;
         }
     }
-
+    //convert a transport segment into bytes that fit inside the network packet payload
     uint8_t encodeSegment(TransportSegment *segment, uint8_t *payload, uint8_t capacity){
         uint8_t i;
 
@@ -96,7 +96,7 @@ implementation {
 
         return TP_HEADER_SIZE + segment->length;
     }
-
+    //read and validate the transport header and data from a received packet
     bool decodeSegment(uint8_t *payload, uint8_t payloadSize, TransportSegment *segment){
         uint8_t i;
 
@@ -132,6 +132,7 @@ implementation {
 // #endregion
 
 // #region Socket Lookup and Allocation
+    //find an existing connection using all four endpoint values, not just the ports
     int8_t findConnection(uint16_t localAddr, uint8_t localPort,
                           uint16_t remoteAddr, uint8_t remotePort) {
         uint8_t i;
@@ -151,7 +152,7 @@ implementation {
 
         return -1;
     }
-
+    //find the listening socket bound to the requested local address and port
     int8_t findListener(uint16_t addr, uint8_t port) {
         uint8_t i;
         for (i=0; i<MAX_NUM_OF_SOCKETS; i++)
@@ -166,7 +167,7 @@ implementation {
         return -1;
     }
 
-
+    //count handshaking and established-but-unaccepted connections for one listener
     uint8_t countPending(int8_t listener) {
         uint8_t i;
         uint8_t count = 0;
@@ -188,7 +189,7 @@ implementation {
         return count;
     }
 
-
+    //reserve an unused socket record and initialize it for a new descriptor
     int8_t allocateSocket() {
         uint8_t i;
 
@@ -207,7 +208,7 @@ implementation {
 
         return -1;
     }
-
+    //convert a 1-based socket descriptor into a valid array index (fd-1)
     int8_t socketIndex(socket_t fd) {
         if(fd == 0 || fd > MAX_NUM_OF_SOCKETS)
             return -1;
@@ -221,14 +222,15 @@ implementation {
 // #endregion
 
 // #region Timer and Sequence Helpers
+    //read the current simulation time from the transport timer
     uint32_t now() {
         return call transportTimer.getNow();
     }
-
+    //check whether a timer deadline has been reached, accounting for timer wraparound
     bool due(uint32_t t, uint32_t deadline) {
         return (int32_t)(t-deadline) >= 0;
     }
-
+    //reset the deadline used to detect a connection that stops making progress
     void progress(socket_store_t *s) {
         s->progressDeadline = now() + TRANSPORT_STALL_MS;
     }
@@ -237,19 +239,18 @@ implementation {
         s->timerActive = TRUE;
         s->retransmissionDeadline = now() + TRANSPORT_RTO_MS;
     }
-
     uint16_t generateISN() {
         return 100 + (call Random.rand16() % 4096);
     }
-
-     uint8_t window(socket_store_t *s) {
+    //calculate free space in this connection's 128-byte receive buffer
+    uint8_t window(socket_store_t *s) {
         return SOCKET_BUFFER_SIZE - (s->nextExpected - s->readBase);
     }
-
+    //return the next expected sequence number, including a received FIN when present
     uint16_t ackNumber(socket_store_t *s) {
         return s->nextExpected + (s->finReceived ? 1 : 0);
     }
-
+    //print the connection endpoints, descriptor, and current transport event for debugging
     void logState(socket_store_t *s, char *eventName) {
         dbg("Project3TGen", "t=%lu node=%u conn=%u:%u->%u:%u fd=%u %s\n", (unsigned long)now(),
             TOS_NODE_ID, s->localAddr, s->src, s->dest.addr, s->dest.port, (unsigned int)(s-sockets+1), eventName);
@@ -258,6 +259,7 @@ implementation {
 // #endregion 
 
 // #region Packet Transmission
+    //encode a transport segment and send it through IP using normal routed unicast
     error_t sendSegment(uint16_t destination, TransportSegment *segment){
         uint8_t payload[PACKET_MAX_PAYLOAD_SIZE];
         uint8_t length;
@@ -269,7 +271,7 @@ implementation {
 
         return call IP.send(destination, PROTOCOL_TCP, payload, length);
     }
-
+    //build and send a control segment such as SYN, ACK, FIN, or WINDOW_CHECK
     error_t sendControl(socket_store_t *s, uint8_t flags, uint16_t seq, uint16_t ack){
         TransportSegment segment;
 
@@ -287,7 +289,7 @@ implementation {
         return sendSegment(s->dest.addr, &segment);    
     }
 
-    
+    //acknowledge received bytes and advertise current receive-buffer space
     void sendAck(socket_store_t *s) {
         uint16_t seq = s->nextSend;
         error_t result;
@@ -310,7 +312,7 @@ implementation {
             result == SUCCESS);
     }
 
-
+    //send or retransmit data from the circular buffer using its original sequence numbers
     error_t sendData(socket_store_t *s, uint16_t seq, uint8_t length, bool retry) {
         TransportSegment segment;
         uint8_t i;
@@ -343,7 +345,7 @@ implementation {
     command void Transport.start() {
         call transportTimer.startPeriodic(TRANSPORT_TIMER_MS);
     }
-
+    //allocate a local socket descriptor, or return 0 if the table is full
     command socket_t Transport.socket(){
         int8_t index = allocateSocket();
 
@@ -353,7 +355,7 @@ implementation {
         return index + 1;
     }
 
-
+    //assign a local node address and port while rejecting conflicting explicit binds
     command error_t Transport.bind(socket_t fd, socket_addr_t *addr) {
         int8_t index = socketIndex(fd);
         uint8_t i;
@@ -361,14 +363,14 @@ implementation {
         if (index < 0 || addr == NULL)
             return FAIL;
 
-        // A socket can only be bound once.
+        //a socket can only be bound once
         if (sockets[index].state != CLOSED || sockets[index].src != 0)
             return FAIL;
 
         if (addr->addr != TOS_NODE_ID || addr->port == 0)
             return FAIL;
 
-        // Check if another socket already uses this local port.
+        //check if another socket already uses this local port
         for (i = 0; i < MAX_NUM_OF_SOCKETS; i++) {
             if (i != index && sockets[i].used &&
                 sockets[i].localAddr == addr->addr &&
@@ -382,8 +384,7 @@ implementation {
         return SUCCESS;
     }
 
-
-
+    //turn a bound socket into a listener with a limit on pending connections
     error_t startListening(socket_t fd, uint8_t maxPending) {
         int8_t index = socketIndex(fd);
         socket_store_t *s;
@@ -407,7 +408,7 @@ implementation {
         return SUCCESS;
     }
 
-    //keep the original Project 3 function
+    //start listening with the default pending-connection capacity from Project 3
     command error_t Transport.listen(socket_t fd) {
         return startListening(fd, MAX_NUM_OF_SOCKETS - 1);
     }
@@ -417,7 +418,7 @@ implementation {
         return startListening(fd, maxPending);
     }
 
-
+    //return one established connection that has not yet been accepted. otherwise would-block
     command socket_t Transport.accept(socket_t fd) {
         int8_t index = socketIndex(fd);
         uint8_t i;
@@ -445,14 +446,14 @@ implementation {
         sockets[index].lastResult = SOCKET_WOULD_BLOCK;
         return 0;
     }
-
+    //find a connected descriptor using the remote node and both port numbers
     command socket_t Transport.lookup(uint16_t remote, uint8_t localPort, uint8_t remotePort) {
         int8_t index = findConnection(TOS_NODE_ID, localPort, remote, remotePort);
         if (index < 0)
             return 0;
         return index + 1;
     }
-
+    //return the result of the last socket operation, including WOULD_BLOCK or EOF
     command uint8_t Transport.status(socket_t fd) {
         int8_t index = socketIndex(fd);
 
@@ -465,7 +466,7 @@ implementation {
 // #endregion
 
 // #region Three-Way Handshake
-
+    //begin the client-side three-way handshake by initializing state and sending SYN
     command error_t Transport.connect(socket_t fd, socket_addr_t *addr){
         int8_t index = socketIndex(fd);
         socket_store_t *s;
@@ -514,7 +515,7 @@ implementation {
 
         return SUCCESS;
     }
-
+    //send the server's SYN-ACK using its own initial sequence number
     error_t sendSynAck(socket_store_t *s) {
         error_t result;
 
@@ -526,9 +527,7 @@ implementation {
         
         return result;
     }
-
-
-
+    //process an incoming SYN, check the listener backlog, and create or reuse a connection
     void handleSyn(uint16_t source, TransportSegment *segment) {
 
         int8_t index;
@@ -560,8 +559,6 @@ implementation {
 
             return;
         }
-
-
         //check if a server is listening
         listener = findListener(TOS_NODE_ID, segment->destPort);
 
@@ -619,7 +616,7 @@ implementation {
             s->localISN, s->nextExpected,
             s->synSubmitted);
     }
-
+    //validate SYN-ACK, send the final ACK, and establish the client connection
     void handleSynAck(uint16_t source, TransportSegment *segment){
         int8_t index;
         socket_store_t *s;
@@ -682,7 +679,7 @@ implementation {
         signal Transport.connectDone(index + 1, SUCCESS);
     }
 
-
+    //complete server-side setup and mark the new connection ready for accept()
     void handleHandshakeAck(uint16_t source, TransportSegment *segment) {
         int8_t index;
         int8_t listener;
@@ -731,8 +728,7 @@ implementation {
 // #endregion
 
 // #region Reliable Data Transfer
-    //store bytes until they are acknowledged; never overwrite unacknowledged data.
-
+    //copy as many application bytes as fit into the send buffer and report the accepted count
     command uint16_t Transport.write(socket_t fd, uint8_t *buff, uint16_t bufflen) {
         int8_t index = socketIndex(fd);
         uint16_t count = 0;
@@ -786,10 +782,7 @@ implementation {
         return count;
     }
 
-
-    //read bytes that have arrived in order and advertise the newly available space
-    //the application consumed the bytes
-
+    //give the application available in-order bytes and distinguish no data from EOF
     command uint16_t Transport.read(socket_t fd, uint8_t *buff, uint16_t bufflen) {
         int8_t index = socketIndex(fd);
         uint16_t count = 0;
@@ -845,11 +838,11 @@ implementation {
         return count;
     }
 
-
+    //project 3 loss test
     command void Transport.dropNextData() {
         testDropNextData = TRUE;
     }
-
+    //process cumulative ACKs, advance the sender window, and update peer flow-control space
     void handleAck(uint16_t source, TransportSegment *segment) {
         int8_t index = findConnection(TOS_NODE_ID, segment->destPort, source, segment->srcPort);
         socket_store_t *s;
@@ -897,14 +890,14 @@ implementation {
         }
 
         
-        // Reject ACKs outside the transmitted range
+        //reject ACKs outside the transmitted range
         if (segment->ack < s->sendBase || segment->ack > s->nextSend)
             return;
 
-        // Number of newly acknowledged bytes
+        //number of newly acknowledged bytes
         count = segment->ack - s->sendBase;
 
-        // Update the receiver's advertised window.
+        //update the receiver's advertised window
         s->peerWindow = segment->window;
 
         //stop checking when the receiver has space
@@ -913,13 +906,13 @@ implementation {
         }
 
         if (count > 0) {
-            // Move the send window forward.
+            //move the send window forward
             s->sendBase = segment->ack;
 
             s->retryCount = 0;
             progress(s);
 
-            // Keep the timer active if DATA is still outstanding.
+            //keep the timer active if DATA is still outstanding
             if (s->sendBase < s->nextSend) {
                 arm(s);
             } else {
@@ -944,7 +937,7 @@ implementation {
         }
     }
 
-    //the network delivered the bytes
+    //accept only the next expected bytes, discard duplicates or gaps, and send an ACK
     void handleData(uint16_t source, TransportSegment *segment) {
         int8_t index = findConnection(TOS_NODE_ID, segment->destPort, source, segment->srcPort);
         socket_store_t *s;
@@ -995,8 +988,7 @@ implementation {
         sendAck(s);
     }
 
-
-    // Respond to a zero-window probe with our current receive window.
+    //reply to a zero-window probe with the receiver's current available space
     void handleWindowCheck(uint16_t source, TransportSegment *segment) {
         int8_t index = findConnection(TOS_NODE_ID,
                                      segment->destPort,
@@ -1025,14 +1017,14 @@ implementation {
 // #endregion
 
  // #region Connection Teardown
-    //keep sequence state around so a duplicate FIN can still be acknowledged
+    //keep closing state for a short period so delayed or duplicate FINs can be handled
     void enterTimeWait(socket_store_t *s) {
         s->state = TIME_WAIT;
         s->timerActive = FALSE;
         s->timeWaitDeadline = now() + TRANSPORT_TIME_WAIT_MS;
         logState(s, "TIME_WAIT");
     }
-
+    //accept FIN in order, acknowledge it, and advance the connection-close state
     void handleFin(uint16_t source, TransportSegment *segment) {
         int8_t index = findConnection(TOS_NODE_ID, segment->destPort, source, segment->srcPort);
         socket_store_t *s;
@@ -1073,7 +1065,7 @@ implementation {
             logState(s, "CLOSE_WAIT");
         }
     }
-
+    //stop a listener immediately or request a graceful close for a connected socket
     command error_t Transport.close(socket_t fd) {
         int8_t index = socketIndex(fd);
         socket_store_t *s;
@@ -1083,8 +1075,8 @@ implementation {
 
         s = &sockets[index];
 
-        // Project 4: Closing a listener stops new connections.
-        // Already-accepted sockets have independent records.
+        //project 4: closing a listener stops new connections
+        //already-accepted sockets have independent records
         if (s->state == LISTEN) {
             s->state = CLOSED;
             s->maxPending = 0;
@@ -1098,7 +1090,7 @@ implementation {
             return SUCCESS;
         }
 
-        // Existing connected-socket behavior remains unchanged.
+        //existing connected-socket behavior remains unchanged
         if (s->state != ESTABLISHED && s->state != CLOSE_WAIT)
             return FAIL;
 
@@ -1108,7 +1100,7 @@ implementation {
         return SUCCESS;
     }
 
-
+    //make a closed socket record available for reuse
     command error_t Transport.release(socket_t fd) {
         int8_t index = socketIndex(fd);
         if (index < 0 || sockets[index].state != CLOSED)
@@ -1119,7 +1111,7 @@ implementation {
  // #endregion
 
 // #region Retransmission and Timeouts
-
+    //mark a connection failed after retry or stall limits and begin bounded cleanup
     void failConnection(uint8_t index) {
         socket_store_t *s = &sockets[index];
         bool opening = s->state == SYN_SENT;
@@ -1131,7 +1123,7 @@ implementation {
         if (opening)
             signal Transport.connectDone(index + 1, FAIL);
     }
-
+    //service each active connection: ACKs, retries, window probes, data, FIN, and cleanup
     event void transportTimer.fired() {
         uint8_t i, length;
         uint8_t retryLength;
@@ -1306,6 +1298,7 @@ implementation {
 // #endregion
 
 // #region Incoming Packet Processing
+    //validate an incoming TCP-like packet and dispatch it to the correct handler
     error_t receiveTransport(pack *packet) {
         TransportSegment segment;
         uint8_t payload[PACKET_MAX_PAYLOAD_SIZE];
@@ -1360,11 +1353,11 @@ implementation {
 
         return SUCCESS;
     }
-
+    //pass a transport packet into the shared receive/dispatch routine
     command error_t Transport.receive(pack *packet) {
         return receiveTransport(packet);
     }
-
+    //process routed packets carrying the transport protocol
     event void IP.received(pack msg) {
         if (msg.protocol == PROTOCOL_TCP) {
             receiveTransport(&msg);
